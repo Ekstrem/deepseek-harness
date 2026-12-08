@@ -275,6 +275,34 @@ class Hmr extends Service {
     return task
   }
 
+  /**
+   * Run a caller-owned mutation that may be *initiated* from inside a transaction without
+   * being *part of* it.
+   *
+   * `runExclusive` rejects a call made from an async context that inherited an open
+   * transaction, which correctly stops a plugin from re-entering the reload it is being
+   * reloaded by. But a caller that merely runs in such a context — an agent tool that
+   * toggles a bundle, a UI action dispatched during a reload — owns an independent mutation
+   * and must not be rejected for an inherited flag it did not raise. Such a caller reached
+   * `HMR transactions cannot be nested` and could never retry: the inherited context never
+   * closes for the lifetime of that session.
+   *
+   * This leaves the inherited transaction for the duration of the call, then queues the
+   * operation behind every pending reload path exactly like `runExclusive`, so the two never
+   * overlap and a real nesting is still impossible.
+   *
+   * The returned promise settles only after the transaction the call was made from has ended.
+   * A caller that awaits it from inside that transaction waits on itself, so such a caller
+   * starts the mutation and lets its own context finish; it is the session-level caller, not
+   * the code inside the reload, that awaits the result.
+   *
+   * @param operation Work that must not overlap module or configuration replacement.
+   * @returns The operation result after its asynchronous work completes.
+   */
+  runExclusiveDetached<T>(operation: () => Promise<T>): Promise<T> {
+    return this.executing.exit(() => this.runExclusive(operation))
+  }
+
   private runReload(operation: () => Promise<void>): Promise<void> {
     return this.runExclusive(async () => {
       if (await this.applicationReady) await operation()

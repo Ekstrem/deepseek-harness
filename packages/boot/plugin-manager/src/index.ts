@@ -1388,7 +1388,11 @@ export class PluginManager extends TypertRemoteService {
   private configure<T>(operation: () => Promise<T>): Promise<T> {
     const hmr = this.ownerContext.get('hmr')
     const apply = () => { this.abort.signal.throwIfAborted(); return operation() }
-    return hmr === undefined ? apply() : hmr.runExclusive(apply)
+    // A management request owns a mutation independent of any reload it may run inside:
+    // an agent tool that toggles a bundle executes in the session's async context, which
+    // inherits an open transaction for the session's lifetime. Plain runExclusive rejected
+    // such a call as nested and the caller could never retry.
+    return hmr === undefined ? apply() : hmr.runExclusiveDetached(apply)
   }
 
   /**

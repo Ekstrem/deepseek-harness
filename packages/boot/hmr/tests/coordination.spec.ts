@@ -59,6 +59,51 @@ it('serializes mutations, rejects nesting and keeps the queue usable after failu
   expect(order).toEqual([1, 2])
 })
 
+it('runs a caller-owned mutation from an inherited transaction without nesting and behind the reload that inherited it', async () => {
+  // An agent tool or a UI action dispatched during a reload runs in an async context that
+  // inherited the open transaction. It owns an independent mutation: it must run after that
+  // transaction, and must not be rejected for a flag it did not raise.
+  const { hmr } = await fixture()
+  const order: number[] = []
+
+  // Inside the inherited context plain runExclusive keeps refusing a real re-entry, while
+  // the detached form is accepted and queued. The caller starts the mutation and lets its
+  // own context finish: awaiting it there would wait on itself.
+  let detached: Promise<number> | undefined
+  await hmr.runExclusive(async () => {
+    order.push(1)
+    await expect(hmr.runExclusive(async () => {})).rejects.toThrow('cannot be nested')
+    detached = hmr.runExclusiveDetached(async () => { order.push(2); return 2 })
+    expect(detached).toBeInstanceOf(Promise)
+    // Still queued, not started: the inherited transaction has not ended.
+    expect(order).toEqual([1])
+  })
+  await expect(detached).resolves.toBe(2)
+  expect(order).toEqual([1, 2])
+
+  // Outside any transaction the detached form behaves exactly like runExclusive.
+  await expect(hmr.runExclusiveDetached(async () => 3)).resolves.toBe(3)
+})
+
+it('never settles a detached mutation awaited from the transaction it was started in', async () => {
+  // The contract the session-level caller must follow. An agent tool runs in a context that
+  // inherited an open transaction for the lifetime of its session, so a detached mutation it
+  // starts can only run once that transaction ends. Awaiting the result from inside that same
+  // transaction waits on itself: that is a hang, which is worse than the honest refusal.
+  const { hmr } = await fixture()
+  let settledInherited = false
+  const inherited = hmr.runExclusive(async () => {
+    const detached = hmr.runExclusiveDetached(async () => 'done')
+    void detached.then(() => { settledInherited = true })
+    // Give the queue every chance to run; it must not, because this transaction is still open.
+    await new Promise((resolve) => setTimeout(resolve, 50))
+    expect(settledInherited).toBe(false)
+  })
+  await inherited
+  // Only now, with the inherited transaction closed, does the queued mutation run.
+  await vi.waitFor(() => expect(settledInherited).toBe(true))
+})
+
 it('holds configuration handlers behind configuration mutations', async () => {
   const { hmr, dir } = await fixture()
   const filename = join(dir, 'package.json')

@@ -145,6 +145,33 @@ it('allows supported bundle activation and permits deselecting an unsupported sa
   expect(await manager.setBundleEnabled('extra', false)).toMatchObject({ changed: true, application: 'applied' })
 })
 
+it('applies a bundle change requested from inside an inherited HMR transaction instead of rejecting it as nested', async () => {
+  // An agent tool that toggles a bundle runs in its session's async context. When that
+  // context inherited an open transaction — a reload of a linked bundle, a UI dispatch — the
+  // request used to fail with "HMR transactions cannot be nested" and could never retry,
+  // because the inherited context stays open for the lifetime of the session.
+  const { ctx, manager, dir } = await fixture()
+  const path = join(dir, 'node_modules/extra/package.json')
+  const metadata = readProfileManifest('test', join(dir, 'node_modules/extra'))
+  metadata.dsh = { bundle: { patch: './cordis.patch.yml', platforms: [process.platform] } }
+  writeFileSync(path, JSON.stringify(metadata))
+  // The fixture starts with "extra" selected, so the request below is a real change.
+  expect(await manager.setBundleEnabled('extra', false)).toMatchObject({ changed: true, application: 'applied' })
+
+  // The request is started inside the inherited transaction and awaited from outside it:
+  // it can only finish once the transaction it was started from has ended.
+  let requested: Promise<unknown> | undefined
+  await ctx.hmr.runExclusive(async () => {
+    // Plain re-entry is still refused inside the inherited context.
+    await expect(ctx.hmr.runExclusive(async () => {})).rejects.toThrow('cannot be nested')
+    requested = manager.setBundleEnabled('extra', true)
+  })
+  await expect(requested).resolves.toMatchObject({ changed: true, application: 'applied' })
+
+  // The GUI path, which starts outside any transaction, keeps working unchanged.
+  expect(await manager.setBundleEnabled('extra', false)).toMatchObject({ changed: true, application: 'applied' })
+})
+
 it.each(['network', 'timeout'] as const)('stops a GitHub %s before pnpm and attributes it to the repository', async (kind) => {
   const { ctx, manager, dir, connection } = await fixture()
   const chunks: PluginInstallLogChunk[] = []
